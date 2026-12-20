@@ -1,0 +1,60 @@
+name: Verify Charge Meter 1.0.2
+on:
+  workflow_dispatch:
+    inputs:
+      sha256:
+        description: SHA-256 from the locally verified final ZIP
+        type: string
+        required: true
+permissions: {}
+jobs:
+  verify:
+    # GitHub requires push access to read draft releases.
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the draft and check both files against the local digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          test "$(gh release view v1.0.2 --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release download v1.0.2 --repo "$GITHUB_REPOSITORY" --pattern Charge-Meter-macOS.zip --pattern SHA256SUMS.txt
+          printf '%s  Charge-Meter-macOS.zip\n' "$EXPECTED" | cmp - SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt
+      - name: Verify version, signature, notarization and startup
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          dest=$(mktemp -d "$RUNNER_TEMP/charge-meter.XXXXXX")
+          ditto -x -k Charge-Meter-macOS.zip "$dest"
+          app="$dest/Charge Meter.app"
+          bin="$app/Contents/MacOS/ChargeMeter"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.lee.charge-meter
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 1.0.2
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = 3
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = 14.0
+          test "$(plutil -extract CFBundleIconFile raw "$plist")" = ChargeMeter.icns
+          test -s "$app/Contents/Resources/ChargeMeter.icns"
+          lipo "$bin" -verify_arch arm64 x86_64
+          codesign --verify --strict --deep --all-architectures "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          syspolicy_check distribution "$app"
+          reading=$("$bin" --reading)
+          [[ "$reading" == "Hidden" || "$reading" == "Charging, "* || "$reading" == *" W, "* ]]
+          "$bin" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          sleep 15
+          kill -0 "$pid"
